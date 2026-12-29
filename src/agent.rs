@@ -132,9 +132,18 @@ struct StoredCreds {
 /// be held open by a producer that keeps writing.
 const MAX_SHUTDOWN_FLUSH_BATCHES: usize = 16;
 
+/// How long a stopping agent waits for the control plane to end the Channel,
+/// which it does once it has read every message on it.
+const SHUTDOWN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the one session may take that a stopping agent without a Channel
+/// opens to ship its buffers.
+const FINAL_SESSION_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Asks a running [`AgentRunner`] to stop gracefully.
 #[derive(Clone)]
 pub struct AgentShutdown {
+    metrics: MetricsBuffer,
     notify: Arc<tokio::sync::Notify>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     done: Arc<tokio::sync::Notify>,
@@ -142,6 +151,11 @@ pub struct AgentShutdown {
 }
 
 impl AgentShutdown {
+    /// Ship the buffered usage now and keep running.
+    pub fn flush_usage(&self) {
+        self.metrics.request_flush();
+    }
+
     /// Signal the agent to finish its current session and stop. Idempotent.
     pub fn trigger(&self) {
         self.stopping
@@ -149,8 +163,9 @@ impl AgentShutdown {
         self.notify.notify_waiters();
     }
 
-    /// Resolves once the agent has shipped what it had buffered and stopped.
-    /// Returns immediately if that already happened.
+    /// Resolves once the agent has stopped: the control plane has read what
+    /// was buffered, or the agent has logged that it has not. Returns
+    /// immediately if that already happened.
     pub async fn finished(&self) {
         if self.finished.load(std::sync::atomic::Ordering::SeqCst) {
             return;
@@ -314,6 +329,7 @@ impl AgentRunner {
     /// flush interval of revenue.
     pub fn shutdown_handle(&self) -> AgentShutdown {
         AgentShutdown {
+            metrics: self.metrics.clone(),
             notify: self.shutdown.clone(),
             stopping: self.stopping.clone(),
             done: self.shutdown_done.clone(),
@@ -356,7 +372,12 @@ impl AgentRunner {
                 self.install_creds(&creds).await;
             }
             None => {
-                self.register_fresh().await?;
+                tokio::select! {
+                    registered = self.register_fresh() => {
+                        registered?;
+                    }
+                    () = self.stop_requested() => {}
+                }
             }
         }
 
@@ -372,6 +393,52 @@ impl AgentRunner {
         self.run_loop().await
     }
 
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Resolves once a stop is asked for; at once when it already was.
+    async fn stop_requested(&self) {
+        let asked = self.shutdown.notified();
+        tokio::pin!(asked);
+        // Registered before the flag is read: a stop between the two still
+        // wakes this.
+        asked.as_mut().enable();
+        if !self.is_stopping() {
+            asked.await;
+        }
+    }
+
+    /// Wait `delay`, or until a stop is asked for.
+    async fn wait_to_retry(&self, delay: Duration) {
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = self.stop_requested() => {}
+        }
+    }
+
+    /// Stop the agent. Usage that no session has shipped gets one more
+    /// session first: the stop can come while the agent waits to reconnect.
+    async fn stop(&self) {
+        if self.metrics.has_unsent() {
+            match tokio::time::timeout(FINAL_SESSION_TIMEOUT, self.run_session()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!(error = %e, "agent: last session before the stop failed"),
+                Err(_) => warn!("agent: last session before the stop did not end in time"),
+            }
+        }
+        if self.metrics.has_unsent() {
+            warn!(
+                samples = self.metrics.buffered(),
+                "agent: stopped with usage that the control plane did not get"
+            );
+        }
+        info!("agent: shutdown requested; run loop stopping");
+        self.shutdown_finished
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.shutdown_done.notify_waiters();
+    }
+
     /// Run the heartbeat + channel loop. Reconnects with backoff
     /// on failure. Returns only when the underlying error is
     /// non-recoverable.
@@ -380,11 +447,8 @@ impl AgentRunner {
         let refresh_window = token_refresh_window(self.cfg.heartbeat_interval);
 
         loop {
-            if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-                info!("agent: shutdown requested; run loop stopping");
-                self.shutdown_finished
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                self.shutdown_done.notify_waiters();
+            if self.is_stopping() {
+                self.stop().await;
                 return Ok(());
             }
             // A token the CP would refuse (or is about to) is replaced before
@@ -402,7 +466,12 @@ impl AgentRunner {
                             ?exp,
                             "agent: instance token expired or about to; re-enrolling before connecting"
                         );
-                        self.register_fresh().await?;
+                        tokio::select! {
+                            registered = self.register_fresh() => {
+                                registered?;
+                            }
+                            () = self.stop_requested() => continue,
+                        }
                     }
                     Err(e) => warn!(
                         error = %e,
@@ -434,12 +503,17 @@ impl AgentRunner {
                             error = %e,
                             "agent: cannot re-enrol after credential rejection; set control_plane.enrollment_url"
                         );
-                        tokio::time::sleep(delay).await;
+                        self.wait_to_retry(delay).await;
                         continue;
                     }
                     discard_stored_creds(&self.cfg.state_dir);
-                    tokio::time::sleep(delay).await;
-                    self.register_fresh().await?;
+                    self.wait_to_retry(delay).await;
+                    tokio::select! {
+                        registered = self.register_fresh() => {
+                            registered?;
+                        }
+                        () = self.stop_requested() => {}
+                    }
                 }
                 Err(e) => match slot_retry_in(&e) {
                     // Retried when the slot frees rather than on the backoff,
@@ -457,7 +531,7 @@ impl AgentRunner {
                         if let Some(applier) = self.license_applier.as_ref() {
                             applier.channel_slot_held(retry_in).await;
                         }
-                        tokio::time::sleep(retry_in).await;
+                        self.wait_to_retry(retry_in).await;
                     }
                     None => {
                         let delay = backoff.next_delay();
@@ -466,7 +540,7 @@ impl AgentRunner {
                             reason: describe_session_error(&e),
                         });
                         self.client.reset().await;
-                        tokio::time::sleep(delay).await;
+                        self.wait_to_retry(delay).await;
                     }
                 },
             }
@@ -584,25 +658,35 @@ impl AgentRunner {
 
         // Read inbound ServerMessages until the stream ends or shutdown is
         // asked for.
-        let inbound_result = tokio::select! {
-            r = self.read_inbound(&mut server_stream, out_tx.clone(), &nonce, &instance_uid) => r,
-            _ = self.shutdown.notified() => Ok(()),
+        let ended = tokio::select! {
+            r = self.read_inbound(&mut server_stream, out_tx.clone(), &nonce, &instance_uid) => Some(r),
+            () = self.stop_requested() => None,
         };
 
-        hb_handle.abort();
-        metrics_handle.abort();
-        logs_handle.abort();
-        if let Some(h) = status_handle {
-            h.abort();
+        // An aborted ticker returns its in-flight batch to the buffer and
+        // gives up its sender when it is dropped, so wait for that.
+        let tickers = [Some(hb_handle), Some(metrics_handle), Some(logs_handle)]
+            .into_iter()
+            .chain([status_handle])
+            .flatten();
+        for ticker in tickers {
+            ticker.abort();
+            let _ = ticker.await;
         }
-        // The abort above returns any in-flight batch to its buffer, so this
-        // ships everything still owed — including whatever accumulated since
-        // the last tick. Only on a requested shutdown: a session that died is
-        // about to be retried, and its buffers carry over to the next one.
-        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-            self.flush_remaining(&out_tx).await;
+        // Only on a requested shutdown: a session that died is about to be
+        // retried, and its buffers carry over to the next one.
+        if let Some(result) = ended {
+            return result;
         }
-        inbound_result
+        self.flush_remaining(&out_tx).await;
+        drop(out_tx);
+        if let Err(e) = wait_until_read(&mut server_stream).await {
+            warn!(
+                error = %e,
+                "agent: the control plane did not confirm the last usage reports"
+            );
+        }
+        Ok(())
     }
 
     /// Drain the metrics and log buffers into the outbound channel before the
@@ -617,10 +701,7 @@ impl AgentRunner {
             if let Some(msg) = crate::metrics::batch_to_message(&batch)
                 && out_tx.send(msg).await.is_err()
             {
-                warn!(
-                    samples = batch.samples.len(),
-                    "agent: outbound closed during shutdown flush; metrics not shipped"
-                );
+                self.metrics.requeue_front(batch);
                 return;
             }
             if empty {
@@ -956,6 +1037,22 @@ fn discard_stored_creds(state_dir: &std::path::Path) {
     }
 }
 
+/// Read the control plane's side of a Channel to its end. The control plane
+/// ends its side after it has read the agent's side to the end, so an agent
+/// that has ended its own side knows from this that its last reports arrived.
+async fn wait_until_read(stream: &mut tonic::Streaming<ServerMessage>) -> anyhow::Result<()> {
+    let read = async {
+        while let Some(msg) = stream.next().await {
+            msg?;
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(SHUTDOWN_CONFIRM_TIMEOUT, read).await {
+        Ok(ended) => ended,
+        Err(_) => anyhow::bail!("no end of the Channel in {SHUTDOWN_CONFIRM_TIMEOUT:?}"),
+    }
+}
+
 /// Floor on how much validity a token must have left before a connect.
 const MIN_TOKEN_REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
 
@@ -1201,22 +1298,7 @@ mod tests {
         let runner = AgentRunner::new(AgentRunnerConfig::default());
         let metrics = runner.metrics();
         for i in 0..3 {
-            metrics.record(crate::metrics::ToolCallSample {
-                plugin_id: "github".into(),
-                tool_name: format!("t{i}"),
-                binding_id: None,
-                started_at: chrono::Utc::now(),
-                duration: Duration::from_millis(1),
-                outcome: crate::metrics::SampleOutcome::Ok,
-                error_code: None,
-                error_hash: None,
-                request_id: None,
-                caller_subject: None,
-                request_payload: None,
-                response_payload: None,
-                payload_encrypted: false,
-                dek_version: 0,
-            });
+            metrics.record(call(&format!("t{i}")));
         }
 
         let (tx, mut rx) = mpsc::channel(8);
@@ -1472,8 +1554,8 @@ mod tests {
             registers: Mutex<u32>,
             /// Sent first on every accepted Channel, as the CP does.
             license: Mutex<Option<mcpg_control_plane_core::proto::LicenseUpdate>>,
-            /// Keeps every accepted Channel's outbound stream open.
-            senders: Mutex<Vec<tokio::sync::mpsc::Sender<Result<ServerMessage, Status>>>>,
+            /// Tool calls read from the Channels.
+            calls: Mutex<usize>,
             /// Channel opens still to refuse as a held slot, and the
             /// milliseconds the refusal says the slot frees in.
             hold_slot: Mutex<(u32, u64)>,
@@ -1525,6 +1607,11 @@ mod tests {
             /// The metadata of every Channel open, in order.
             pub fn channel_metadata(&self) -> Vec<Opened> {
                 self.inner.channel_metadata.lock().unwrap().clone()
+            }
+
+            /// How many tool calls the CP has taken in.
+            pub fn calls(&self) -> usize {
+                *self.inner.calls.lock().unwrap()
             }
 
             /// Refuse the next `opens` Channel opens as the CP refuses one
@@ -1604,7 +1691,20 @@ mod tests {
                         kind: Some(Kind::LicenseUpdate(update)),
                     }));
                 }
-                self.inner.senders.lock().unwrap().push(tx);
+                // Reads the agent's side to its end before it ends its own, and
+                // takes its time over a report, as the CP does.
+                let inner = self.inner.clone();
+                let mut incoming = request.into_inner();
+                tokio::spawn(async move {
+                    use mcpg_control_plane_core::proto::agent_message::Kind;
+                    while let Ok(Some(msg)) = incoming.message().await {
+                        if let Some(Kind::MetricsReport(report)) = msg.kind {
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            *inner.calls.lock().unwrap() += report.invocations.len();
+                        }
+                    }
+                    drop(tx);
+                });
                 Ok(Response::new(Box::pin(
                     tokio_stream::wrappers::ReceiverStream::new(rx),
                 )))
@@ -1699,6 +1799,95 @@ mod tests {
             }
         }
         seen
+    }
+
+    fn call(tool: &str) -> crate::metrics::ToolCallSample {
+        crate::metrics::ToolCallSample {
+            plugin_id: "github".into(),
+            tool_name: tool.into(),
+            binding_id: None,
+            started_at: chrono::Utc::now(),
+            duration: Duration::from_millis(1),
+            outcome: crate::metrics::SampleOutcome::Ok,
+            error_code: None,
+            error_hash: None,
+            request_id: None,
+            caller_subject: None,
+            request_payload: None,
+            response_payload: None,
+            payload_encrypted: false,
+            dek_version: 0,
+        }
+    }
+
+    /// `finished()` is what the process waits for before it exits, so the CP
+    /// has the calls by then, not only the agent's outbound queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_control_plane_has_the_last_calls_when_the_agent_has_stopped() {
+        let cp = fake_cp::FakeCp::new();
+        let endpoint = fake_cp::serve(cp.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let runner = runner_against(endpoint, dir.path());
+        let (metrics, stop) = (runner.metrics(), runner.shutdown_handle());
+        let mut events = runner.subscribe();
+        let task = tokio::spawn(async move { runner.run().await });
+        events_until(&mut events, |e| {
+            matches!(e, AgentEvent::HeartbeatSent { .. })
+        })
+        .await;
+
+        metrics.record(call("one"));
+        metrics.record(call("two"));
+        stop.trigger();
+        tokio::time::timeout(Duration::from_secs(8), stop.finished())
+            .await
+            .expect("the agent stops");
+
+        assert_eq!(cp.calls(), 2);
+        assert!(!metrics.has_unsent());
+        task.await.unwrap().unwrap();
+    }
+
+    /// A stop that comes while the agent waits to reconnect does not wait for
+    /// the retry, and the calls buffered since the last session still arrive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_between_two_sessions_ships_the_buffered_calls() {
+        let cp = fake_cp::FakeCp::new();
+        cp.hold_slot(1, 60_000);
+        let endpoint = fake_cp::serve(cp.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let runner = runner_against(endpoint, dir.path());
+        let (metrics, stop) = (runner.metrics(), runner.shutdown_handle());
+        let mut events = runner.subscribe();
+        let task = tokio::spawn(async move { runner.run().await });
+        events_until(&mut events, |e| {
+            matches!(e, AgentEvent::ChannelDisconnected { .. })
+        })
+        .await;
+
+        metrics.record(call("one"));
+        stop.trigger();
+        tokio::time::timeout(Duration::from_secs(8), stop.finished())
+            .await
+            .expect("the agent stops before its retry is due");
+
+        assert_eq!(cp.calls(), 1);
+        task.await.unwrap().unwrap();
+    }
+
+    /// An agent that never enrolled has nothing to wait for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_ends_an_enrolment_that_gets_no_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = runner_against("http://127.0.0.1:1".into(), dir.path());
+        let stop = runner.shutdown_handle();
+        let task = tokio::spawn(async move { runner.run().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.trigger();
+        tokio::time::timeout(Duration::from_secs(5), stop.finished())
+            .await
+            .expect("the agent stops");
+        task.await.unwrap().unwrap();
     }
 
     /// A cached token the CP refuses is replaced through Register, not

@@ -374,7 +374,7 @@ impl MetricsBuffer {
     /// restore its dropped counts. Samples that no longer fit are counted as
     /// dropped, by billability, rather than discarded quietly — the ledger
     /// stays neutral to buffer overflow either way.
-    fn requeue_front(&self, batch: Drained) {
+    pub(crate) fn requeue_front(&self, batch: Drained) {
         let mut ring = self.inner.buf.lock();
         // Reverse, because each push_front puts its sample ahead of the last.
         for sample in batch.samples.into_iter().rev() {
@@ -403,8 +403,21 @@ impl MetricsBuffer {
     }
 
     /// Samples waiting for the next flush.
-    fn buffered(&self) -> usize {
+    pub(crate) fn buffered(&self) -> usize {
         self.inner.buf.lock().samples.len()
+    }
+
+    /// Whether a drain now would give anything to report.
+    pub(crate) fn has_unsent(&self) -> bool {
+        self.buffered() > 0
+            || self.inner.dropped_overflow.load(Ordering::Relaxed) > 0
+            || self.inner.dropped_non_billable.load(Ordering::Relaxed) > 0
+            || !self.inner.events.lock().counts.is_empty()
+    }
+
+    /// Wake the flush loop before its next tick.
+    pub fn request_flush(&self) {
+        self.inner.flush_early.notify_one();
     }
 
     /// BLAKE3 hex hash of an error message — operators correlate
